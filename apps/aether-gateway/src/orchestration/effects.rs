@@ -1733,8 +1733,33 @@ async fn record_pool_error_effect(
     }
 
     let Some(pool_context) = resolve_pool_feedback_context(state, context).await else {
+        // Directly scheduled Kiro keys need the same persistent quota signal
+        // as pool keys. Otherwise every request can hit the exhausted account.
+        let kiro_quota_rejected = kiro_error_indicates_quota_exhaustion(
+            effect.status_code,
+            effect.error_body,
+            effect.headers,
+        ) && state
+            .read_provider_transport_snapshot(
+                &context.plan.provider_id,
+                &context.plan.endpoint_id,
+                &context.plan.key_id,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|transport| {
+                transport
+                    .provider
+                    .provider_type
+                    .trim()
+                    .eq_ignore_ascii_case("kiro")
+            });
+        if kiro_quota_rejected {
+            record_kiro_quota_exhaustion(state, context, effect.status_code).await;
+        }
         // 非号池 Key 没有冷却 KV，但上游「几秒后再来」的提示仍然值得同 Key 立即重试一次。
-        if applies_key_effects {
+        if applies_key_effects && !kiro_quota_rejected {
             remember_immediate_retry_hint_without_pool(state, context, &effect).await;
         }
         return;
@@ -1757,11 +1782,13 @@ async fn record_pool_error_effect(
     {
         return;
     }
-    if is_kiro
-        && (effect.status_code == 402
-            || (effect.status_code == 429
-                && error_body_indicates_quota_exhaustion(effect.error_body)))
-    {
+    let kiro_quota_rejected = is_kiro
+        && kiro_error_indicates_quota_exhaustion(
+            effect.status_code,
+            effect.error_body,
+            effect.headers,
+        );
+    if kiro_quota_rejected {
         record_kiro_quota_exhaustion(state, context, effect.status_code).await;
     }
     let decision = record_admin_provider_pool_error_with_context(
@@ -1776,7 +1803,7 @@ async fn record_pool_error_effect(
     )
     .await;
     if let Some(decision) = decision.as_ref() {
-        if decision.action == CooldownAction::ImmediateRetry {
+        if decision.action == CooldownAction::ImmediateRetry && !kiro_quota_rejected {
             let _ = remember_pool_immediate_retry_hint(
                 context.plan,
                 decision
@@ -1816,9 +1843,35 @@ async fn record_pool_error_effect(
     .await;
 }
 
-/// A payment/quota rejection must also reach catalog admission: score-only
-/// feedback can be bypassed by the pool's fallback candidate scan. Keep the
-/// account exhausted until its known reset or a successful quota refresh.
+fn kiro_error_indicates_quota_exhaustion(
+    status_code: u16,
+    error_body: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> bool {
+    if status_code == 402 {
+        return true;
+    }
+    status_code == 429
+        && (error_body_indicates_quota_exhaustion(error_body)
+            || headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("x-amzn-errortype")
+                    && value
+                        .to_ascii_lowercase()
+                        .contains("servicequotaexceededexception")
+            })
+            || error_body
+                .and_then(|body| serde_json::from_str::<Value>(body).ok())
+                .and_then(|body| {
+                    body.get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .is_some_and(|reason| reason.eq_ignore_ascii_case("MONTHLY_REQUEST_COUNT")))
+}
+
+/// A payment/quota rejection must reach catalog admission for both direct and
+/// pool scheduling. Keep the account exhausted until its known reset or a
+/// successful quota refresh.
 async fn record_kiro_quota_exhaustion(
     state: &AppState,
     context: LocalExecutionEffectContext<'_>,
@@ -3046,8 +3099,12 @@ mod tests {
             )
     }
 
-    fn kiro_pool_state(upstream_metadata: Option<Value>) -> AppState {
-        let mut provider = sample_pool_health_provider();
+    fn kiro_state(upstream_metadata: Option<Value>, pool_enabled: bool) -> AppState {
+        let mut provider = if pool_enabled {
+            sample_pool_health_provider()
+        } else {
+            sample_health_provider()
+        };
         provider.provider_type = "kiro".to_string();
         let mut endpoint = sample_health_endpoint();
         endpoint.api_format = "claude:messages".to_string();
@@ -3065,6 +3122,85 @@ mod tests {
                 GatewayDataState::with_provider_catalog_repository_for_tests(repository)
                     .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY),
             )
+    }
+
+    fn kiro_pool_state(upstream_metadata: Option<Value>) -> AppState {
+        kiro_state(upstream_metadata, true)
+    }
+
+    #[tokio::test]
+    async fn direct_kiro_monthly_limit_402_persists_account_exhaustion() {
+        let state = kiro_state(None, false);
+        let plan = sample_claude_plan();
+        let headers = BTreeMap::from([(
+            "x-amzn-errortype".to_string(),
+            "ServiceQuotaExceededException:http://internal.amazon.com/coral/com.amazon.aws.codewhisperer/"
+                .to_string(),
+        )]);
+        apply_local_execution_effect(
+            &state,
+            LocalExecutionEffectContext {
+                plan: &plan,
+                report_context: None,
+            },
+            LocalExecutionEffect::PoolError(LocalPoolErrorEffect {
+                status_code: 402,
+                classification: LocalFailoverClassification::RetryUpstreamFailure,
+                headers: &headers,
+                error_body: Some(
+                    r#"{"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"#,
+                ),
+            }),
+        )
+        .await;
+
+        let key = state
+            .read_provider_catalog_keys_by_ids(&[plan.key_id.clone()])
+            .await
+            .expect("key should load")
+            .remove(0);
+        assert!(aether_provider_pool::provider_pool_key_account_quota_exhausted(&key, "kiro"));
+        assert_eq!(
+            key.status_snapshot.as_ref().unwrap()["quota"]["source"],
+            "upstream_error"
+        );
+        assert_eq!(
+            key.status_snapshot.as_ref().unwrap()["quota"]["exhausted"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn kiro_monthly_limit_429_does_not_grant_immediate_retry() {
+        for pool_enabled in [false, true] {
+            for (case, body, error_type) in [
+                ("reason", r#"{"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"#, None),
+                ("header", r#"{"message":"You have reached the limit."}"#, Some("ServiceQuotaExceededException:http://internal.amazon.com/coral/com.amazon.aws.codewhisperer/")),
+            ] {
+                let state = kiro_state(None, pool_enabled);
+                let mut plan = sample_claude_plan();
+                plan.request_id = format!("kiro-limit-{pool_enabled}-{case}");
+                let mut headers = BTreeMap::from([("Retry-After".to_string(), "1".to_string())]);
+                if let Some(error_type) = error_type {
+                    headers.insert("x-amzn-errortype".to_string(), error_type.to_string());
+                }
+                apply_local_execution_effect(
+                    &state,
+                    LocalExecutionEffectContext { plan: &plan, report_context: None },
+                    LocalExecutionEffect::PoolError(LocalPoolErrorEffect {
+                        status_code: 429,
+                        classification: LocalFailoverClassification::RetryUpstreamFailure,
+                        headers: &headers,
+                        error_body: Some(body),
+                    }),
+                ).await;
+
+                let key = state.read_provider_catalog_keys_by_ids(&[plan.key_id.clone()])
+                    .await.expect("key should load").remove(0);
+                assert!(aether_provider_pool::provider_pool_key_account_quota_exhausted(&key, "kiro"));
+                assert!(super::take_pool_immediate_retry_hint(&plan).is_none());
+            }
+        }
     }
 
     #[tokio::test]

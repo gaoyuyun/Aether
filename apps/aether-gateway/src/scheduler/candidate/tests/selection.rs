@@ -2749,6 +2749,83 @@ async fn skips_kiro_candidate_when_account_quota_is_exhausted_and_pool_flag_enab
 }
 
 #[tokio::test]
+async fn direct_kiro_skips_exhausted_account_without_pool_settings() {
+    let mut kiro_row = sample_row();
+    kiro_row.provider_id = "provider-kiro".to_string();
+    kiro_row.provider_name = "kiro".to_string();
+    kiro_row.provider_type = "kiro".to_string();
+    kiro_row.endpoint_id = "endpoint-kiro".to_string();
+    kiro_row.endpoint_api_format = "claude:messages".to_string();
+    kiro_row.key_id = "key-kiro".to_string();
+    kiro_row.key_auth_type = "oauth".to_string();
+    kiro_row.key_api_formats = Some(vec!["claude:messages".to_string()]);
+
+    let mut fallback_row = sample_row();
+    fallback_row.provider_id = "provider-fallback".to_string();
+    fallback_row.endpoint_id = "endpoint-fallback".to_string();
+    fallback_row.endpoint_api_format = "claude:messages".to_string();
+    fallback_row.key_id = "key-fallback".to_string();
+    fallback_row.key_api_formats = Some(vec!["claude:messages".to_string()]);
+
+    for quota_from_upstream_error in [false, true] {
+        let mut kiro_provider = sample_provider("provider-kiro", None);
+        kiro_provider.provider_type = "kiro".to_string();
+        let mut kiro_key = sample_key("key-kiro", "provider-kiro", Some(10));
+        kiro_key.auth_type = "oauth".to_string();
+        kiro_key.upstream_metadata = Some(if quota_from_upstream_error {
+            json!({"kiro": {"remaining": 90, "updated_at": 1}})
+        } else {
+            json!({"kiro": {"remaining": 0, "updated_at": 1}})
+        });
+        if quota_from_upstream_error {
+            kiro_key.status_snapshot = Some(json!({"quota": {
+                "version": 2,
+                "provider_type": "kiro",
+                "source": "upstream_error",
+                "exhausted": true,
+                "windows": [{
+                    "code": "usage",
+                    "scope": "account",
+                    "is_exhausted": true
+                }]
+            }}));
+        }
+
+        let state = AppState::new().expect("state should build").with_data_state_for_tests(
+            GatewayDataState::with_candidate_selection_provider_catalog_quota_and_request_candidates_for_tests(
+                Arc::new(InMemoryMinimalCandidateSelectionReadRepository::seed(vec![
+                    kiro_row.clone(), fallback_row.clone(),
+                ])),
+                Arc::new(InMemoryProviderCatalogReadRepository::seed(
+                    vec![kiro_provider, sample_provider("provider-fallback", None)],
+                    Vec::new(),
+                    vec![kiro_key, sample_key("key-fallback", "provider-fallback", Some(10))],
+                )),
+                Arc::new(InMemoryProviderQuotaRepository::seed(vec![])),
+                Arc::new(InMemoryRequestCandidateRepository::seed(vec![])),
+            ),
+        );
+        let (selected, skipped) = collect_selectable_candidates_with_skip_reasons(
+            state.data.as_ref(),
+            &state,
+            "claude:messages",
+            "gpt-4.1",
+            false,
+            None,
+            100,
+        )
+        .await
+        .expect("selection should succeed");
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].key_id, "key-fallback");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].candidate.key_id, "key-kiro");
+        assert_eq!(skipped[0].skip_reason, "account_quota_exhausted");
+    }
+}
+
+#[tokio::test]
 async fn same_priority_candidates_prefer_healthier_provider_key_before_id_order() {
     let mut first = sample_row();
     first.provider_id = "provider-a".to_string();

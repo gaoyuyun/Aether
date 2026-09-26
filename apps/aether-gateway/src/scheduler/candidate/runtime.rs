@@ -489,7 +489,12 @@ fn read_key_account_quota_exhaustion_map(
                         .get(candidate.provider_id.as_str())
                         .copied()
                         .unwrap_or(false);
-                    hard_blocked || (skip_configured && account_exhausted)
+                    // Kiro's account quota applies to every model. Directly
+                    // scheduled Kiro providers have no pool setting to opt in
+                    // to quota filtering, so honor their exhausted snapshot.
+                    let kiro_account_quota =
+                        candidate.provider_type.trim().eq_ignore_ascii_case("kiro");
+                    hard_blocked || ((skip_configured || kiro_account_quota) && account_exhausted)
                 });
             (candidate.key_id.clone(), exhausted)
         })

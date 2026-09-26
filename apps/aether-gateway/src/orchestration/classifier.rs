@@ -194,7 +194,7 @@ pub(crate) const fn classify_anthropic_failure_disposition(
                 FailureTokenAction::ForceRefresh,
                 generic.preserve_upstream_error,
             ),
-            403 => FailureDisposition::new(
+            402 | 403 => FailureDisposition::new(
                 generic.retry_action,
                 FailureScope::Credential,
                 FailureTokenAction::None,
@@ -241,7 +241,9 @@ pub(crate) const fn classify_anthropic_failure_disposition(
             FailureTokenAction::ForceRefresh,
             true,
         ),
-        403 => FailureDisposition::new(
+        // Payment/quota failures (including Kiro's monthly request limit)
+        // cannot recover by retrying the same credential.
+        402 | 403 => FailureDisposition::new(
             FailureRetryAction::NextCredential,
             FailureScope::Credential,
             FailureTokenAction::None,
@@ -991,6 +993,29 @@ mod tests {
         assert!(disposition.failure_scope.affects_credential());
         assert!(!disposition.failure_scope.allows_key_wide_effects());
         assert!(disposition.preserve_upstream_error);
+    }
+
+    #[test]
+    fn kiro_payment_required_rotates_credentials_and_honors_explicit_stop() {
+        for classification in [
+            LocalFailoverClassification::UseDefault,
+            LocalFailoverClassification::RetryUpstreamFailure,
+            LocalFailoverClassification::RetryStatusCode,
+        ] {
+            let disposition = classify_anthropic_failure_disposition(classification, 402);
+            assert_eq!(disposition.retry_action, FailureRetryAction::NextCredential);
+            assert_eq!(disposition.failure_scope, FailureScope::Credential);
+            assert_eq!(disposition.token_action, FailureTokenAction::None);
+            assert!(disposition.preserve_upstream_error);
+        }
+        for classification in [
+            LocalFailoverClassification::StopStatusCode,
+            LocalFailoverClassification::StopErrorPattern,
+        ] {
+            let disposition = classify_anthropic_failure_disposition(classification, 402);
+            assert_eq!(disposition.retry_action, FailureRetryAction::Stop);
+            assert_eq!(disposition.failure_scope, FailureScope::Credential);
+        }
     }
 
     #[test]
